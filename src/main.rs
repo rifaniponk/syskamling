@@ -53,10 +53,32 @@ enum Command {
         #[arg(long)]
         logs: bool,
     },
+    /// Make the RAPL (powercap) energy counters readable by the current
+    /// user so CPU package power works without sudo. The GUI invokes this
+    /// as root through pkexec; manually it is `sudo syskamling rapl-grant`.
+    RaplGrant,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+
+    // Privileged one-shot, handled before the Docker probe and the runtime
+    // so `pkexec syskamling rapl-grant` stays a silent, fast root helper.
+    if let Some(Command::RaplGrant) = &cli.command {
+        match hw::grant_rapl() {
+            Ok(done) => {
+                for f in &done {
+                    println!("granted read access: {}", f.display());
+                }
+                println!("OK: CPU package power readable until the next reboot");
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("rapl-grant failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -84,5 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             gui::run_with(rt, &cli.socket, cli.refresh, shot, cli.expand)
         }
         Some(Command::Tui { logs }) => tui::run(rt, &cli.socket, cli.refresh, logs),
+        // handled as a privileged one-shot above; never reaches here
+        Some(Command::RaplGrant) => Ok(()),
     }
 }

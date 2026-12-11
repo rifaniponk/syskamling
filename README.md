@@ -11,7 +11,7 @@ egui/eframe window, ~10–20 MB resident.
 ## Features
 
 - Desktop GUI (default): Containers / Images / Volumes / Agents / Hardware /
-  Ports / Processes / Strata / Logs / Settings tabs,
+  Power / Ports / Processes / Strata / Logs / Settings tabs,
   dark theme, status-dot pulse, action spinners, log fade-in
 - Container actions from the detail panel: start/stop, restart, logs,
   remove (with confirmation dialog)
@@ -27,6 +27,11 @@ egui/eframe window, ~10–20 MB resident.
   (AMD via sysfs, NVIDIA via nvidia-smi), per-disk read/write rates, lifetime
   bytes, active time, queue depth and NVMe drive temperature, plus a named
   machine inventory: CPU, motherboard, GPUs, RAM, SSDs, NICs
+- Power tab — where every watt goes: total draw from a monitorable PSU over
+  USB (the `msipsu` hwmon driver: MSI PSUs), per-GPU draw (NVIDIA via
+  nvidia-smi incl. power limit, AMD via sysfs), CPU package power via RAPL
+  when readable, a stacked "where the watts go" breakdown with the derived
+  board/RAM/storage remainder, and the PSU's rails, fan and temperature
 - Ports tab — every listening port on the machine, the process behind
   it, and which container (if any) publishes it
 - Processes tab — every process ranked by CPU and memory, Task-Manager style:
@@ -72,6 +77,30 @@ syskamling -s /path/to/docker.sock
   command, ports, and action buttons (Start/Stop, Restart, Logs, Remove).
 - Double-click a container to jump straight to its logs.
 - The filter box at the top of the sidebar filters the current list.
+
+### CPU package power (RAPL)
+
+The kernel exposes per-package energy counters
+(`/sys/class/powercap/intel-rapl:*/energy_uj`) root-only by default, so the
+CPU watts tile shows "no data" for ordinary users. The Power page then offers
+an **Enable CPU power (admin)** button: it asks polkit (`pkexec`) for your
+password once and flips the counters to world-readable until the next reboot.
+The same thing from a terminal:
+
+```sh
+sudo syskamling rapl-grant
+```
+
+For a reboot-proof grant, add a udev rule in `/etc/udev/rules.d/99-rapl.rules`:
+
+```
+ACTION=="add", SUBSYSTEM=="powercap", RUN+="/bin/sh -c 'chmod 0444 /sys%p/energy_uj'"
+```
+
+then `sudo udevadm control --reload && sudo udevadm trigger -s powercap`.
+
+Note: world-readable energy counters are a local side-channel (another user
+could infer CPU activity) — fine on a personal machine, not on a shared one.
 
 ### TUI keys
 

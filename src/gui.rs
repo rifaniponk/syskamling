@@ -19,7 +19,7 @@ use crate::docker::{
     self, ContainerSummary, DiskSummary, Docker, DockerError, EventMessage, ImageSummary, LogLine,
     StatsSample, StreamKind, SystemInfo,
 };
-use crate::hw::{HwSample, Sampler};
+use crate::hw::{self as hwmod, HwSample, Sampler};
 use crate::hw_inventory as hwinv;
 use crate::hw_inventory::{gpu_stats, gpu_stats_hwmon_only, GpuStat};
 use crate::icons::{self as iconsmod, TexCache};
@@ -44,6 +44,7 @@ pub enum Tab {
     Volumes,
     Agents,
     Hardware,
+    Power,
     Processes,
     Ports,
     Strata,
@@ -225,6 +226,18 @@ struct Gui {
     hw_cpu_temp_hist: VecDeque<f64>,
     hw_gpu_temp_hist: VecDeque<f64>,
     hw_disk_temp_hist: VecDeque<f64>,
+    /// PSU total output watts, for the Power page trend
+    hw_psu_w_hist: VecDeque<f64>,
+    /// summed GPU power draw in watts
+    hw_gpu_pwr_hist: VecDeque<f64>,
+    /// summed CPU package power (RAPL) in watts
+    hw_cpu_pwr_hist: VecDeque<f64>,
+    /// true when RAPL counters exist but are root-only: the Power page then
+    /// offers the pkexec "Enable CPU power" button
+    rapl_grant_needed: bool,
+    /// true when the pkexec spawn failed (no polkit on the system): the
+    /// button hint falls back to the manual sudo command
+    rapl_grant_failed: bool,
     /// live per-GPU stats (busy, VRAM, temp, power)
     gpus: Vec<GpuStat>,
     // --- ports tab ---
@@ -327,6 +340,11 @@ impl Gui {
             hw_cpu_temp_hist: VecDeque::new(),
             hw_gpu_temp_hist: VecDeque::new(),
             hw_disk_temp_hist: VecDeque::new(),
+            hw_psu_w_hist: VecDeque::new(),
+            hw_gpu_pwr_hist: VecDeque::new(),
+            hw_cpu_pwr_hist: VecDeque::new(),
+            rapl_grant_needed: false,
+            rapl_grant_failed: false,
             gpus: Vec::new(),
             ports: Vec::new(),
             selected_port: None,
@@ -507,7 +525,29 @@ impl Gui {
         }
         push_opt(&mut self.hw_gpu_temp_hist, gpu_temp);
         push_opt(&mut self.hw_disk_temp_hist, disk_temp);
+        // power page trends: PSU total, summed GPU draw, summed CPU package
+        push_opt(&mut self.hw_psu_w_hist, s.psu.as_ref().map(|p| p.power_w));
+        let gpu_w: f64 = gpus
+            .iter()
+            .filter_map(|g| g.power_mw)
+            .map(|w| w as f64 / 1000.0)
+            .sum();
+        if gpu_w > 0.0 {
+            push(&mut self.hw_gpu_pwr_hist, gpu_w);
+        }
+        if s.rapl.iter().any(|d| d.is_package && d.watts.is_some()) {
+            let cpu_w: f64 = s
+                .rapl
+                .iter()
+                .filter(|d| d.is_package)
+                .filter_map(|d| d.watts)
+                .sum();
+            push(&mut self.hw_cpu_pwr_hist, cpu_w);
+        }
         self.gpus = gpus;
+        // re-check each sample: once the counters are granted (or revoked at
+        // reboot) the Power page button must appear / disappear accordingly
+        self.rapl_grant_needed = hwmod::rapl_grant_needed();
         self.hw = Some(s);
     }
 
@@ -987,8 +1027,8 @@ impl eframe::App for SysKamlingApp {
             self.spawn_proc_scan();
             self.spawn_strata_poll();
             // nvidia-smi (~50 ms) runs off the UI thread only when the
-            // Hardware tab is visible; the result lands via the channel.
-            if self.gui.tab == Tab::Hardware
+            // Hardware or Power tab is visible; the result lands via the channel.
+            if matches!(self.gui.tab, Tab::Hardware | Tab::Power)
                 && self.last_gpu_stats.elapsed() >= Duration::from_secs_f64(self.refresh.max(1.0))
             {
                 self.last_gpu_stats = Instant::now();
@@ -1595,6 +1635,7 @@ impl SysKamlingApp {
             (Tab::Volumes, "Volumes", g.volumes.len().to_string()),
             (Tab::Agents, "Agents", g.agents.len().to_string()),
             (Tab::Hardware, "Hardware", String::new()),
+            (Tab::Power, "Power", String::new()),
             (Tab::Processes, "Processes", g.procs.len().to_string()),
             (Tab::Ports, "Ports", g.ports.len().to_string()),
             (Tab::Strata, "Strata", String::new()),
@@ -2935,6 +2976,7 @@ impl SysKamlingApp {
                         let usage = hwinv::disk_usage();
                         self.hardware_view(ui, &hwinv::INVENTORY, &usage)
                     }
+                    Tab::Power => self.power_view(ui),
                     Tab::Ports => self.port_detail(ui),
                     Tab::Processes => {
                         self.proc_search(ui);
@@ -4767,6 +4809,352 @@ impl SysKamlingApp {
         let _ = hw_body;
     }
     // ------------------------------------------------------------------
+    // Power tab: where every watt goes — PSU total, per GPU, per CPU
+    // ------------------------------------------------------------------
+
+    fn power_view(&mut self, ui: &mut Ui) {
+        let Some(s) = self.gui.hw.clone() else {
+            empty_state(
+                ui,
+                "Collecting…",
+                "The first hardware sample lands in a moment.",
+            );
+            return;
+        };
+        let gpus = self.gui.gpus.clone();
+        let psu = s.psu.clone();
+        let psu_w = psu.as_ref().map(|p| p.power_w);
+        let gpu_w: f64 = gpus
+            .iter()
+            .filter_map(|g| g.power_mw)
+            .map(|w| w as f64 / 1000.0)
+            .sum();
+        let gpu_named = gpus.iter().any(|g| g.power_mw.is_some());
+        let pkgs: Vec<&crate::hw::RaplDomain> = s.rapl.iter().filter(|d| d.is_package).collect();
+        let cpu_w: Option<f64> = if pkgs.iter().any(|d| d.watts.is_some()) {
+            Some(pkgs.iter().filter_map(|d| d.watts).sum())
+        } else {
+            None
+        };
+        let known_w = gpu_w + cpu_w.unwrap_or(0.0);
+        let sub = match psu_w {
+            Some(t) => format!(
+                "{t:.0} W total · {} GPU · {}",
+                gpus.len(),
+                cpu_w
+                    .map(|w| format!("{w:.0} W CPU"))
+                    .unwrap_or_else(|| "CPU n/a".into())
+            ),
+            None => "no PSU telemetry — component draw only".to_string(),
+        };
+        page_header(ui, "Power", &sub);
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(16.0);
+
+                // ---- KPI row: total, GPUs, CPU ----
+                let psu_hist: Vec<f64> = self.gui.hw_psu_w_hist.iter().copied().collect();
+                let gpu_hist: Vec<f64> = self.gui.hw_gpu_pwr_hist.iter().copied().collect();
+                let cpu_hist: Vec<f64> = self.gui.hw_cpu_pwr_hist.iter().copied().collect();
+                let hottest_gpu = gpus
+                    .iter()
+                    .filter_map(|g| g.temp_c.map(|t| (g.name.clone(), t)))
+                    .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                let kpis = vec![
+                    Kpi {
+                        label: "Total draw",
+                        device: if psu.is_some() {
+                            "PSU output".into()
+                        } else {
+                            "components only".into()
+                        },
+                        value: psu_w
+                            .map(|w| format!("{w:.0} W"))
+                            .unwrap_or_else(|| "—".into()),
+                        sub: match &psu {
+                            Some(p) => {
+                                let mut parts = Vec::new();
+                                if let Some(t) = p.temp_c {
+                                    parts.push(format!("{} °C", temp_str(t)));
+                                }
+                                if let Some(f) = p.fan_rpm {
+                                    parts.push(format!("fan {f} rpm"));
+                                }
+                                if let Some(v) = p.input_v {
+                                    parts.push(format!("in {v:.0} V"));
+                                }
+                                if parts.is_empty() {
+                                    "power supply telemetry".into()
+                                } else {
+                                    parts.join(" · ")
+                                }
+                            }
+                            None => "no monitorable PSU found".into(),
+                        },
+                        color: AMBER,
+                        viz: Viz::Spark(psu_hist),
+                        glyph: Some("power"),
+                    },
+                    Kpi {
+                        label: "GPU",
+                        device: format!(
+                            "{} card{}",
+                            gpus.len(),
+                            if gpus.len() == 1 { "" } else { "s" }
+                        ),
+                        value: if gpu_named {
+                            format!("{gpu_w:.0} W")
+                        } else {
+                            "—".into()
+                        },
+                        sub: match hottest_gpu {
+                            Some((name, t)) if gpu_named => {
+                                format!("{gpu_w:.0} W · hottest {} °C · {name}", temp_str(t))
+                            }
+                            _ => "power not exposed by drivers".into(),
+                        },
+                        color: CYAN,
+                        viz: Viz::Spark(gpu_hist),
+                        glyph: Some("gpu"),
+                    },
+                    Kpi {
+                        label: "CPU",
+                        device: hwinv::INVENTORY.cpu.clone(),
+                        value: cpu_w
+                            .map(|w| format!("{w:.0} W"))
+                            .unwrap_or_else(|| "—".into()),
+                        sub: match (cpu_w, s.cpu_temp_c.or(s.temp_c)) {
+                            (Some(_), Some(t)) => format!("{} °C · RAPL", temp_str(t)),
+                            (None, Some(t)) => {
+                                format!("{} °C · package power needs root (RAPL)", temp_str(t))
+                            }
+                            (Some(_), None) => "RAPL".into(),
+                            (None, None) => "package power needs root (RAPL)".into(),
+                        },
+                        color: ACCENT,
+                        viz: Viz::Spark(cpu_hist),
+                        glyph: Some("cpu"),
+                    },
+                ];
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.columns(3, |cols| {
+                        for (col, k) in cols.iter_mut().zip(&kpis) {
+                            kpi_card(col, k);
+                        }
+                    });
+                });
+                // RAPL counters exist but are root-only: offer a one-click
+                // pkexec grant instead of a dead "no data" tile
+                if self.gui.rapl_grant_needed {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Enable CPU power (admin)").clicked() {
+                            self.gui.rapl_grant_failed = !spawn_rapl_grant();
+                        }
+                        let note = if self.gui.rapl_grant_failed {
+                            "pkexec unavailable — run `sudo syskamling rapl-grant` in a terminal"
+                        } else {
+                            "asks for your password once (polkit); counters go back to root-only after a reboot"
+                        };
+                        ui.label(RichText::new(note).size(11.5).color(FAINT));
+                    });
+                }
+                ui.add_space(14.0);
+
+                // ---- breakdown: one row per watt consumer ----
+                section_heading(ui, "Where the watts go");
+                ui.add_space(6.0);
+                // segment colors: GPUs cycle the palette, CPU packages get
+                // ACCENT, the derived remainder stays muted
+                let palette = [CYAN, VIOLET, GREEN, RED, AMBER];
+                let mut segs: Vec<(String, f64, Color32, String)> = Vec::new();
+                for (i, g) in gpus.iter().filter(|g| g.power_mw.is_some()).enumerate() {
+                    let mut detail = String::new();
+                    if let Some(t) = g.temp_c {
+                        detail.push_str(&format!("{} °C", temp_str(t)));
+                    }
+                    if let Some(b) = g.busy_pct {
+                        if !detail.is_empty() {
+                            detail.push_str(" · ");
+                        }
+                        detail.push_str(&format!("{b:.0}% busy"));
+                    }
+                    if let Some(l) = g.power_limit_mw {
+                        if !detail.is_empty() {
+                            detail.push_str(" · ");
+                        }
+                        detail.push_str(&format!("limit {} W", l as f64 / 1000.0));
+                    }
+                    segs.push((
+                        g.name.clone(),
+                        g.power_mw.unwrap_or(0) as f64 / 1000.0,
+                        palette[i % palette.len()],
+                        detail,
+                    ));
+                }
+                for d in pkgs.iter().filter(|d| d.watts.is_some()) {
+                    let name = if d.name.starts_with("package") {
+                        "CPU package".to_string()
+                    } else {
+                        d.name.clone()
+                    };
+                    segs.push((name, d.watts.unwrap_or(0.0), ACCENT, String::new()));
+                }
+                segs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                if let Some(t) = psu_w {
+                    let rest = (t - known_w).max(0.0);
+                    if rest > 1.0 {
+                        segs.push((
+                            "Board · RAM · storage · fans".to_string(),
+                            rest,
+                            MUTED,
+                            "derived: PSU total minus measured components".into(),
+                        ));
+                    }
+                }
+                card(ui, |ui| {
+                    if segs.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "no power telemetry found — no PSU hwmon, \
+                             GPU power counters or readable RAPL domains",
+                            )
+                            .size(12.5)
+                            .color(FAINT),
+                        );
+                        return;
+                    }
+                    let total: f64 = segs.iter().map(|x| x.1).sum();
+                    // stacked share bar
+                    let w = ui.available_width();
+                    let (bar, _) = ui.allocate_exact_size(Vec2::new(w, 12.0), Sense::hover());
+                    let p = ui.painter();
+                    let mut x = bar.left();
+                    for (_, watts, color, _) in &segs {
+                        let seg_w = (bar.width() * (*watts / total.max(1e-9)) as f32).max(2.0);
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(x, bar.top()),
+                                Vec2::new(seg_w, bar.height()),
+                            ),
+                            2.0,
+                            color.gamma_multiply(0.85),
+                        );
+                        x += seg_w;
+                    }
+                    ui.add_space(10.0);
+                    for (name, watts, color, detail) in &segs {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("●").size(10.0).color(*color));
+                            ui.label(RichText::new(name).size(12.5).color(TEXT));
+                            let bar_w = (ui.available_width() - 150.0).max(40.0);
+                            let frac = (*watts / total.max(1e-9)) as f32;
+                            let (br, _) =
+                                ui.allocate_exact_size(Vec2::new(bar_w, 8.0), Sense::hover());
+                            progress(ui.painter(), br, frac, *color);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.0}%",
+                                            watts / total.max(1e-9) * 100.0
+                                        ))
+                                        .size(11.5)
+                                        .color(FAINT),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{watts:.0} W"))
+                                            .font(FontId::monospace(12.5))
+                                            .color(TEXT),
+                                    );
+                                },
+                            );
+                        });
+                        if !detail.is_empty() {
+                            ui.indent(egui::Id::new(name.as_str()), |ui| {
+                                ui.label(RichText::new(detail).size(11.0).color(FAINT).weak());
+                            });
+                        }
+                    }
+                    if cpu_w.is_none() && psu.is_some() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "CPU package power is inside the derived remainder: RAPL \
+                                 energy counters are root-only on this system.",
+                            )
+                            .size(11.5)
+                            .color(FAINT)
+                            .weak(),
+                        );
+                    }
+                });
+
+                // ---- PSU detail: rails, fan, temperature, trend ----
+                if let Some(p) = &psu {
+                    ui.add_space(14.0);
+                    section_heading(ui, "Power supply");
+                    ui.add_space(6.0);
+                    let hist: Vec<f64> = self.gui.hw_psu_w_hist.iter().copied().collect();
+                    card(ui, |ui| {
+                        card_title(ui, "PSU output", &format!("{:.0} W", p.power_w));
+                        for rail in &p.rails {
+                            let label = if rail.label.ends_with('v') || rail.label.ends_with('V') {
+                                format!("{} rail", &rail.label[..rail.label.len() - 1])
+                            } else {
+                                rail.label.clone()
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(label).size(12.5).color(MUTED));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let mut parts = Vec::new();
+                                        if let Some(v) = rail.volts {
+                                            parts.push(format!("{v:.2} V"));
+                                        }
+                                        if let Some(a) = rail.amps {
+                                            parts.push(format!("{a:.1} A"));
+                                        }
+                                        if let Some(w) = rail.watts {
+                                            parts.push(format!("{w:.0} W"));
+                                        }
+                                        ui.label(
+                                            RichText::new(parts.join(" · "))
+                                                .font(FontId::monospace(12.5))
+                                                .color(TEXT),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                        ui.add_space(6.0);
+                        let mut foot = vec![p.driver.clone()];
+                        if let Some(v) = p.input_v {
+                            foot.push(format!("AC input {v:.1} V"));
+                        }
+                        if let Some(f) = p.fan_rpm {
+                            foot.push(format!("fan {f} rpm"));
+                        }
+                        if let Some(t) = p.temp_c {
+                            foot.push(format!("{} °C", temp_str(t)));
+                        }
+                        if !foot.is_empty() {
+                            ui.label(RichText::new(foot.join("  ·  ")).size(11.5).color(FAINT));
+                        }
+                        ui.add_space(8.0);
+                        let w = ui.available_width();
+                        area_chart(ui, &hist, AMBER, Vec2::new(w, 60.0), |v| {
+                            format!("{v:.0} W")
+                        });
+                    });
+                }
+            });
+    }
+    // ------------------------------------------------------------------
     // Ports tab: the socket detail page
     // ------------------------------------------------------------------
 
@@ -6483,6 +6871,21 @@ enum Viz {
     Spark(Vec<f64>),
 }
 
+/// Hand the RAPL one-shot to polkit: `pkexec` pops the desktop's graphical
+/// password dialog and runs this same binary as root with `rapl-grant`.
+/// Returns true when the helper was spawned — the chmod itself lands
+/// asynchronously and shows up on the next hardware sample.
+fn spawn_rapl_grant() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    std::process::Command::new("pkexec")
+        .arg(exe)
+        .arg("rapl-grant")
+        .spawn()
+        .is_ok()
+}
+
 fn kpi_card(ui: &mut Ui, k: &Kpi) {
     Frame::NONE
         .fill(SURFACE)
@@ -6536,10 +6939,20 @@ fn kpi_card(ui: &mut Ui, k: &Kpi) {
                     p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, k.color)));
                 }
                 Viz::Spark(_) => {
+                    // "collecting…" only makes sense while samples are
+                    // actually arriving. A tile whose value is the em-dash
+                    // sentinel has no source at all (RAPL needs root, no PSU,
+                    // driver hides power) — say "no data" instead of implying
+                    // a collection that will never land.
+                    let note = if k.value.trim() == "—" {
+                        "no data"
+                    } else {
+                        "collecting…"
+                    };
                     p.text(
                         r.left_center(),
                         egui::Align2::LEFT_CENTER,
-                        "collecting…",
+                        note,
                         FontId::proportional(11.5),
                         FAINT,
                     );
@@ -6637,6 +7050,7 @@ fn tab_label(tab: Tab) -> &'static str {
         Tab::Volumes => "Volumes",
         Tab::Agents => "Agents",
         Tab::Hardware => "Hardware",
+        Tab::Power => "Power",
         Tab::Ports => "Ports",
         Tab::Processes => "Processes",
         Tab::Strata => "Strata",
@@ -6862,6 +7276,17 @@ fn icon_glyph(p: &egui::Painter, kind: &str, c: Pos2, r: f32, col: Color32) {
                 ],
                 s,
             );
+        }
+        "power" => {
+            // lightning bolt, same mark as the nav icon
+            let pt = |x: f32, y: f32| Pos2::new(c.x + r * x, c.y + r * y);
+            let pts = vec![
+                pt(0.55, -1.0),
+                pt(-0.5, 0.18),
+                pt(0.12, 0.18),
+                pt(-0.35, 1.0),
+            ];
+            p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, col)));
         }
         "gauge" => {
             // speedometer: arc + needle
@@ -7845,6 +8270,17 @@ fn nav_icon(p: &egui::Painter, tab: Tab, r: Rect, c: Color32) {
                 p.line_segment([Pos2::new(b.left(), u), Pos2::new(b.left() - pin, u)], s);
                 p.line_segment([Pos2::new(b.right(), u), Pos2::new(b.right() + pin, u)], s);
             }
+        }
+        Tab::Power => {
+            // lightning bolt: a zigzag from top to bottom
+            let pt = |x: f32, y: f32| Pos2::new(r.left() + r.width() * x, r.top() + r.height() * y);
+            let pts = vec![
+                pt(0.62, 0.02),
+                pt(0.26, 0.54),
+                pt(0.55, 0.54),
+                pt(0.32, 0.98),
+            ];
+            p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, c)));
         }
         Tab::Ports => {
             // a network jack / plug: rectangle body, prongs on top
@@ -9230,6 +9666,7 @@ fn tab_from_name(s: &str) -> Tab {
         "volumes" => Tab::Volumes,
         "agents" => Tab::Agents,
         "hardware" => Tab::Hardware,
+        "power" => Tab::Power,
         "ports" => Tab::Ports,
         "strata" => Tab::Strata,
         "logs" => Tab::Logs,
@@ -11091,5 +11528,207 @@ mod hw_titles_tests {
             "memory+swap combo card still present"
         );
         assert!(all.contains("Swap"), "swap card missing");
+    }
+}
+
+#[cfg(test)]
+mod power_page_tests {
+    use super::*;
+    use crate::hw::{PsuRail, PsuStat, RaplDomain};
+
+    fn fake_psu() -> PsuStat {
+        PsuStat {
+            driver: "msipsu".into(),
+            power_w: 578.0,
+            input_v: Some(210.5),
+            rails: vec![PsuRail {
+                label: "+12v".into(),
+                volts: Some(11.75),
+                amps: Some(44.25),
+                watts: Some(520.0),
+            }],
+            fan_rpm: Some(878),
+            temp_c: Some(48.0),
+        }
+    }
+
+    fn fake_gpus() -> Vec<GpuStat> {
+        vec![
+            GpuStat {
+                name: "GeForce RTX 3090".into(),
+                busy_pct: Some(80.0),
+                temp_c: Some(60.0),
+                vram_total: 0,
+                vram_used: 0,
+                power_mw: Some(251_000),
+                power_limit_mw: Some(280_000),
+                driver: "nvidia",
+            },
+            GpuStat {
+                name: "GeForce RTX 4070 SUPER".into(),
+                busy_pct: Some(5.0),
+                temp_c: Some(34.0),
+                vram_total: 0,
+                vram_used: 0,
+                power_mw: Some(12_700),
+                power_limit_mw: Some(220_000),
+                driver: "nvidia",
+            },
+        ]
+    }
+
+    fn power_app(ctx: &egui::Context) -> SysKamlingApp {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        let mut app = SysKamlingApp::new_offscreen(ctx, tx, rx, rt);
+        app.gui.tab = Tab::Power;
+        app
+    }
+
+    #[test]
+    fn power_page_breaks_down_psu_gpus_and_remainder() {
+        let _probe = PROBE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let ctx = egui::Context::default();
+        let mut app = power_app(&ctx);
+        let mut s = HwSample::default();
+        s.psu = Some(fake_psu());
+        s.ncpu = 32;
+        app.gui.push_hw(s, fake_gpus());
+        let texts = offscreen_pass(&ctx, &mut app, (1280.0, 1600.0), |a, ui| a.power_view(ui));
+        let all: String = texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // KPI tiles: PSU total and summed GPU draw
+        assert!(all.contains("578 W"), "PSU total missing: {all}");
+        assert!(all.contains("264 W"), "GPU sum missing: {all}");
+        // breakdown section with per-GPU rows and the derived remainder
+        assert!(
+            all.contains("Where the watts go"),
+            "breakdown heading missing: {all}"
+        );
+        assert!(all.contains("GeForce RTX 3090"), "GPU row missing: {all}");
+        assert!(all.contains("limit 280 W"), "GPU limit missing: {all}");
+        // 578 - 263.7 = 314.3 W remainder
+        assert!(
+            all.contains("Board · RAM · storage · fans"),
+            "remainder row missing: {all}"
+        );
+        assert!(all.contains("314 W"), "remainder watts missing: {all}");
+        // PSU detail section: rails and footer stats
+        assert!(all.contains("Power supply"), "PSU section missing: {all}");
+        assert!(all.contains("+12 rail"), "rail row missing: {all}");
+        assert!(all.contains("11.75 V"), "rail voltage missing: {all}");
+        assert!(all.contains("fan 878 rpm"), "PSU fan missing: {all}");
+        // CPU has no RAPL here: the KPI must explain why, not just show —
+        assert!(
+            all.contains("package power needs root (RAPL)"),
+            "CPU RAPL note missing: {all}"
+        );
+    }
+
+    #[test]
+    fn power_page_shows_rapl_cpu_packages() {
+        let _probe = PROBE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let ctx = egui::Context::default();
+        let mut app = power_app(&ctx);
+        let mut s = HwSample::default();
+        s.psu = Some(fake_psu());
+        s.rapl = vec![RaplDomain {
+            name: "package-0".into(),
+            is_package: true,
+            watts: Some(88.0),
+        }];
+        app.gui.push_hw(s, fake_gpus());
+        let texts = offscreen_pass(&ctx, &mut app, (1280.0, 1600.0), |a, ui| a.power_view(ui));
+        let all: String = texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("88 W"), "CPU package watts missing: {all}");
+        assert!(
+            all.contains("CPU package"),
+            "CPU package row missing: {all}"
+        );
+        // with the CPU known, the remainder shrinks: 578 - 263.7 - 88 = 226.3
+        assert!(all.contains("226 W"), "adjusted remainder missing: {all}");
+    }
+
+    #[test]
+    fn power_page_without_telemetry_is_graceful() {
+        let _probe = PROBE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let ctx = egui::Context::default();
+        let mut app = power_app(&ctx);
+        app.gui.push_hw(HwSample::default(), Vec::new());
+        let texts = offscreen_pass(&ctx, &mut app, (1280.0, 1600.0), |a, ui| a.power_view(ui));
+        let all: String = texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all.contains("no power telemetry found"),
+            "empty-state note missing: {all}"
+        );
+        assert!(
+            all.contains("no monitorable PSU found"),
+            "PSU KPI note missing: {all}"
+        );
+        // with no source at all, empty tiles must not pretend to collect:
+        // the placeholder flips to "no data" for em-dash-valued KPIs
+        assert!(
+            !all.contains("collecting…"),
+            "empty tiles must not say collecting…: {all}"
+        );
+        assert!(all.contains("no data"), "no-data placeholder missing: {all}");
+        // with the grant flag set (a root-only-RAPL box), the page must offer
+        // the pkexec button — set explicitly so CI boxes without powercap
+        // still exercise the wiring
+        app.gui.rapl_grant_needed = true;
+        let texts = offscreen_pass(&ctx, &mut app, (1280.0, 1600.0), |a, ui| a.power_view(ui));
+        let all: String = texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all.contains("Enable CPU power (admin)"),
+            "pkexec grant button missing: {all}"
+        );
+    }
+
+    #[test]
+    fn nav_rail_lists_the_power_tab() {
+        let _probe = PROBE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        let mut app = SysKamlingApp::new_offscreen(&ctx, tx, rx, rt);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1280.0, 900.0),
+        ));
+        ctx.begin_pass(raw);
+        app.nav_rail(&ctx);
+        let _ = ctx.end_pass();
+        let rects = NAV_ROW_RECTS.lock().unwrap();
+        assert!(
+            rects.iter().any(|(t, _)| *t == Tab::Power),
+            "Power row missing from the nav rail"
+        );
+        // the tab label itself must resolve
+        assert_eq!(tab_label(Tab::Power), "Power");
+        assert_eq!(tab_from_name("power"), Tab::Power);
     }
 }
