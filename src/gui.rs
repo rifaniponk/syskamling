@@ -6897,10 +6897,20 @@ fn kpi_card(ui: &mut Ui, k: &Kpi) {
                     p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, k.color)));
                 }
                 Viz::Spark(_) => {
+                    // "collecting…" only makes sense while samples are
+                    // actually arriving. A tile whose value is the em-dash
+                    // sentinel has no source at all (RAPL needs root, no PSU,
+                    // driver hides power) — say "no data" instead of implying
+                    // a collection that will never land.
+                    let note = if k.value.trim() == "—" {
+                        "no data"
+                    } else {
+                        "collecting…"
+                    };
                     p.text(
                         r.left_center(),
                         egui::Align2::LEFT_CENTER,
-                        "collecting…",
+                        note,
                         FontId::proportional(11.5),
                         FAINT,
                     );
@@ -11628,6 +11638,13 @@ mod power_page_tests {
             all.contains("no monitorable PSU found"),
             "PSU KPI note missing: {all}"
         );
+        // with no source at all, empty tiles must not pretend to collect:
+        // the placeholder flips to "no data" for em-dash-valued KPIs
+        assert!(
+            !all.contains("collecting…"),
+            "empty tiles must not say collecting…: {all}"
+        );
+        assert!(all.contains("no data"), "no-data placeholder missing: {all}");
     }
 
     #[test]
