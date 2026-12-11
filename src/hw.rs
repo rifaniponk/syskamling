@@ -41,6 +41,57 @@ pub struct HwSample {
     pub gpu_temp_c: Option<f64>,
     /// Per physical disk: live rates plus lifetime counters.
     pub disks: Vec<DiskStat>,
+    /// PSU telemetry, when a monitorable power supply is attached (the MSI
+    /// PSU's USB link binds the `msipsu` hwmon driver). The total is the
+    /// output side: everything the system draws, minus PSU conversion loss.
+    pub psu: Option<PsuStat>,
+    /// RAPL (powercap) domains with live watts. Empty when powercap is
+    /// absent or its energy counters are not readable — `energy_uj` is
+    /// root-only (0400) on most installs, so this is often empty.
+    pub rapl: Vec<RaplDomain>,
+}
+
+/// One PSU output rail, e.g. +12 V: 11.75 V · 44.3 A · 520 W.
+#[derive(Clone, Debug)]
+pub struct PsuRail {
+    /// Rail name from the sysfs label, e.g. "+12v".
+    pub label: String,
+    /// Output voltage in volts.
+    pub volts: Option<f64>,
+    /// Output current in amps.
+    pub amps: Option<f64>,
+    /// volts × amps, when both are known.
+    pub watts: Option<f64>,
+}
+
+/// Live stats for a PSU that exposes itself through hwmon.
+#[derive(Clone, Debug)]
+pub struct PsuStat {
+    /// hwmon driver name ("msipsu").
+    pub driver: String,
+    /// Total output power in watts (power1_input is in microwatts).
+    pub power_w: f64,
+    /// AC input voltage in volts, when exposed (in0).
+    pub input_v: Option<f64>,
+    /// Output rails with voltage, current and derived wattage.
+    pub rails: Vec<PsuRail>,
+    /// PSU fan speed in RPM.
+    pub fan_rpm: Option<u32>,
+    /// PSU internal temperature in Celsius.
+    pub temp_c: Option<f64>,
+}
+
+/// One powercap (RAPL) domain: a CPU package, core group, uncore or DRAM
+/// energy counter turned into average watts between two samples.
+#[derive(Clone, Debug)]
+pub struct RaplDomain {
+    /// Domain name from sysfs, e.g. "package-0", "core", "dram".
+    pub name: String,
+    /// True for package-level domains — one per physical CPU.
+    pub is_package: bool,
+    /// Average watts since the previous sample. None on the first sample
+    /// (no delta yet) or when the counter jumped reset.
+    pub watts: Option<f64>,
 }
 
 /// One named temperature sensor, e.g. ("CPU", "Tctl", 72.4).
@@ -89,6 +140,8 @@ struct Counters {
     cpu_cores: Vec<[u64; 8]>,
     disk: Vec<(String, u64, u64)>, // name, sectors read, sectors written
     net: Vec<(String, u64, u64)>,  // iface, rx bytes, tx bytes
+    /// powercap domains: dir, energy counter, counter range (µJ)
+    rapl: Vec<(String, u64, u64)>,
 }
 
 #[derive(Default)]
@@ -106,6 +159,7 @@ impl Sampler {
         let (all, cores) = read_cpu_times();
         s.ncpu = cores.len().max(1);
         let now = Instant::now();
+        let rapl_now = rapl_domains();
         if let Some(p) = &self.prev {
             let dt = now.duration_since(p.at).as_secs_f64().max(1e-3);
             s.cpu_pct = busy_pct(&p.cpu_all, &all);
@@ -153,13 +207,35 @@ impl Sampler {
             }
             s.net_rx_bps = rx as f64 / dt;
             s.net_tx_bps = tx as f64 / dt;
+            // RAPL: average watts per domain from the energy-counter delta,
+            // wrapping at max_energy_range_uj when the counter rolls over.
+            for (dir, name, is_pkg, cur) in &rapl_now {
+                let Some((c_energy, c_max)) = *cur else {
+                    continue;
+                };
+                let Some((_, p_energy, p_max)) = p.rapl.iter().find(|(d, _, _)| d == dir) else {
+                    continue;
+                };
+                let max = c_max.max(*p_max).max(1);
+                s.rapl.push(RaplDomain {
+                    name: name.clone(),
+                    is_package: *is_pkg,
+                    watts: rapl_watts(*p_energy, c_energy, max, dt),
+                });
+            }
         }
+        // ---- power supply: total draw + rails from the msipsu hwmon ----
+        s.psu = scan_psu("/sys/class/hwmon");
         self.prev = Some(Counters {
             at: now,
             cpu_all: all,
             cpu_cores: cores.clone(),
             disk: cur_disk_keys(),
             net: s_netdev(),
+            rapl: rapl_now
+                .iter()
+                .filter_map(|(d, _, _, e)| e.map(|(en, max)| (d.clone(), en, max)))
+                .collect(),
         });
 
         // ---- load average --------------------------------------------------
@@ -374,6 +450,116 @@ fn s_netdev() -> Vec<(String, u64, u64)> {
         out.push((name.to_string(), rx, tx));
     }
     out
+}
+
+/// Average watts from a powercap energy counter (µJ) over `dt` seconds.
+/// The counter wraps at `max`; a wrap is handled by adding the remainder.
+fn rapl_watts(prev: u64, cur: u64, max: u64, dt: f64) -> Option<f64> {
+    let dt = dt.max(1e-3);
+    let delta = if cur >= prev {
+        cur - prev
+    } else {
+        // wrapped: remainder of the old range plus the new value
+        max.saturating_sub(prev).saturating_add(cur)
+    };
+    Some(delta as f64 * 1e-6 / dt) // µJ -> J -> W
+}
+
+/// One powercap domain scan row: dir name, domain name, is_package,
+/// Option<(energy_uj, max_energy_range_uj)>.
+type RaplEntry = (String, String, bool, Option<(u64, u64)>);
+
+/// All powercap domains under /sys/class/powercap, sorted by dir name.
+/// energy_uj is 0400 root on most installs — unreadable domains carry
+/// None and simply drop out. The bare "intel-rapl"/"amd-rapl" symlink
+/// (no ':') is skipped.
+fn rapl_domains() -> Vec<RaplEntry> {
+    let Ok(entries) = fs::read_dir("/sys/class/powercap") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries.flatten() {
+        let dir_name = e.file_name().to_string_lossy().into_owned();
+        if !dir_name.contains(':') {
+            continue;
+        }
+        let dir = e.path();
+        let name = fs::read_to_string(dir.join("name"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let energy = fs::read_to_string(dir.join("energy_uj"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        let max = fs::read_to_string(dir.join("max_energy_range_uj"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let is_package = name.starts_with("package");
+        out.push((dir_name, name, is_package, energy.map(|en| (en, max))));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Find the PSU's hwmon dir (driver `msipsu`) and parse total power,
+/// per-rail voltage/current, fan RPM and temperature. `root` is a parameter
+/// so tests can point it at a fake sysfs tree.
+fn scan_psu(root: &str) -> Option<PsuStat> {
+    let entries = fs::read_dir(root).ok()?;
+    for e in entries.flatten() {
+        let dir = e.path();
+        let driver = fs::read_to_string(dir.join("name"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if driver != "msipsu" {
+            continue;
+        }
+        let num = |f: &str| {
+            fs::read_to_string(dir.join(f))
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+        };
+        // total output power: the first power{N}_input, in microwatts
+        let power_w = (0..8)
+            .filter_map(|i| num(&format!("power{i}_input")))
+            .next()?
+            / 1e6;
+        let input_v = (0..8)
+            .filter_map(|i| num(&format!("in{i}_input")))
+            .next()
+            .map(|mv| mv / 1000.0);
+        // rails: curr{i} pairs with in{i} (in0 is the AC input, skipped);
+        // currents are milliamps, voltages millivolts
+        let mut rails = Vec::new();
+        for i in 1..=8 {
+            let Some(ma) = num(&format!("curr{i}_input")) else {
+                continue;
+            };
+            let label = fs::read_to_string(dir.join(format!("curr{i}_label")))
+                .ok()
+                .map(|s| s.trim().trim_start_matches("curr ").trim().to_string())
+                .unwrap_or_else(|| format!("rail {i}"));
+            let volts = num(&format!("in{i}_input")).map(|mv| mv / 1000.0);
+            let amps = Some(ma / 1000.0);
+            rails.push(PsuRail {
+                label,
+                watts: volts.zip(amps).map(|(v, a)| v * a),
+                volts,
+                amps,
+            });
+        }
+        let fan_rpm = num("fan1_input").map(|v| v as u32);
+        let temp_c = num("temp1_input").map(|v| v / 1000.0);
+        return Some(PsuStat {
+            driver,
+            power_w,
+            input_v,
+            rails,
+            fan_rpm,
+            temp_c,
+        });
+    }
+    None
 }
 
 /// hwmon driver names grouped by what they measure.
@@ -596,6 +782,93 @@ mod tests {
                 .iter()
                 .filter(|d| d.name.starts_with("nvme"))
                 .all(|d| d.temp_c.is_some()));
+        }
+    }
+
+    #[test]
+    fn rapl_watts_converts_energy_delta() {
+        // 25 J (= 25e6 µJ) over 1 s -> 25 W
+        let w = rapl_watts(0, 25_000_000, 1_000_000_000, 1.0).unwrap();
+        assert!((w - 25.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rapl_watts_handles_counter_wrap() {
+        // counter wrapped past max between samples
+        let max = 1000;
+        let w = rapl_watts(900, 200, max, 1.0).unwrap();
+        assert!((w - 300e-6).abs() < 1e-9); // 300 µJ in 1 s
+    }
+
+    #[test]
+    fn scan_psu_parses_a_fake_msipsu_tree() {
+        let root = std::env::temp_dir().join(format!("syskamling-psu-test-{}", std::process::id()));
+        let hw = root.join("hwmon9");
+        fs::create_dir_all(&hw).unwrap();
+        fs::write(hw.join("name"), "msipsu\n").unwrap();
+        fs::write(hw.join("power1_input"), "578000000\n").unwrap(); // 578 W
+        fs::write(hw.join("power1_label"), "power total\n").unwrap();
+        fs::write(hw.join("in0_input"), "210500\n").unwrap(); // 210.5 V AC in
+        fs::write(hw.join("curr1_input"), "44250\n").unwrap(); // 44.25 A
+        fs::write(hw.join("curr1_label"), "curr +12v\n").unwrap();
+        fs::write(hw.join("in1_input"), "11750\n").unwrap(); // 11.75 V
+        fs::write(hw.join("fan1_input"), "878\n").unwrap();
+        fs::write(hw.join("temp1_input"), "48000\n").unwrap();
+        // a non-PSU hwmon dir must be ignored
+        let other = root.join("hwmon5");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("name"), "k10temp\n").unwrap();
+
+        let p = scan_psu(root.to_str().unwrap()).expect("msipsu dir must be found");
+        assert!((p.power_w - 578.0).abs() < 0.01);
+        assert!((p.input_v.unwrap() - 210.5).abs() < 0.01);
+        assert_eq!(p.fan_rpm, Some(878));
+        assert!((p.temp_c.unwrap() - 48.0).abs() < 0.01);
+        assert_eq!(p.rails.len(), 1);
+        let r = &p.rails[0];
+        assert_eq!(r.label, "+12v");
+        assert!((r.volts.unwrap() - 11.75).abs() < 0.01);
+        assert!((r.amps.unwrap() - 44.25).abs() < 0.01);
+        assert!((r.watts.unwrap() - 11.75 * 44.25).abs() < 0.01);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scan_psu_without_driver_is_none() {
+        let root =
+            std::env::temp_dir().join(format!("syskamling-psu-empty-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        assert!(scan_psu(root.to_str().unwrap()).is_none());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn live_sample_psu_is_plausible_when_present() {
+        let mut s = Sampler::default();
+        s.sample();
+        std::thread::sleep(Duration::from_millis(120));
+        let b = s.sample();
+        if let Some(p) = &b.psu {
+            assert!(
+                p.power_w > 0.0 && p.power_w < 3000.0,
+                "implausible PSU draw {}",
+                p.power_w
+            );
+            for r in &p.rails {
+                if let Some(w) = r.watts {
+                    assert!((0.0..3000.0).contains(&w), "implausible rail wattage {w}");
+                }
+            }
+            if let Some(t) = p.temp_c {
+                assert!((0.0..120.0).contains(&t), "implausible PSU temp {t}");
+            }
+        }
+        // RAPL domains, when exposed, must carry sane names
+        for d in &b.rapl {
+            assert!(!d.name.is_empty());
+            if let Some(w) = d.watts {
+                assert!((0.0..1000.0).contains(&w), "implausible RAPL wattage {w}");
+            }
         }
     }
 

@@ -11,7 +11,7 @@ egui/eframe window, ~10–20 MB resident.
 ## Features
 
 - Desktop GUI (default): Containers / Images / Volumes / Agents / Hardware /
-  Ports / Processes / Strata / Logs / Settings tabs,
+  Power / Ports / Processes / Strata / Logs / Settings tabs,
   dark theme, status-dot pulse, action spinners, log fade-in
 - Container actions from the detail panel: start/stop, restart, logs,
   remove (with confirmation dialog)
@@ -27,6 +27,11 @@ egui/eframe window, ~10–20 MB resident.
   (AMD via sysfs, NVIDIA via nvidia-smi), per-disk read/write rates, lifetime
   bytes, active time, queue depth and NVMe drive temperature, plus a named
   machine inventory: CPU, motherboard, GPUs, RAM, SSDs, NICs
+- Power tab — where every watt goes: total draw from a monitorable PSU over
+  USB (the `msipsu` hwmon driver: MSI PSUs), per-GPU draw (NVIDIA via
+  nvidia-smi incl. power limit, AMD via sysfs), CPU package power via RAPL
+  when readable, a stacked "where the watts go" breakdown with the derived
+  board/RAM/storage remainder, and the PSU's rails, fan and temperature
 - Ports tab — every listening port on the machine, the process behind
   it, and which container (if any) publishes it
 - Processes tab — every process ranked by CPU and memory, Task-Manager style:
