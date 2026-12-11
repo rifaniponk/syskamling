@@ -501,6 +501,65 @@ fn rapl_domains() -> Vec<RaplEntry> {
     out
 }
 
+/// energy_uj counter files under the powercap tree, one per `name:name`
+/// domain dir (the bare "intel-rapl" symlink carries none). Backs the
+/// grant / needs-grant checks below.
+fn rapl_energy_files(base: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut out: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path().join("energy_uj"))
+        .filter(|p| {
+            p.parent()
+                .and_then(|d| d.file_name())
+                .map(|n| n.to_string_lossy().contains(':'))
+                .unwrap_or(false)
+                && p.exists()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// True when the kernel exposes RAPL counters but the current user cannot
+/// read them (0400 root on most installs) — the state the GUI's
+/// "Enable CPU power" button exists for. False when powercap is absent or
+/// every counter is already readable.
+pub fn rapl_grant_needed() -> bool {
+    let files = rapl_energy_files(&std::path::Path::new("/sys/class/powercap"));
+    !files.is_empty()
+        && files
+            .iter()
+            .any(|f| fs::OpenOptions::new().read(true).open(f).is_err())
+}
+
+/// Flip every RAPL energy counter to 0444 so unprivileged users can read
+/// them — the same tradeoff a udev rule makes, resets at reboot. The GUI
+/// runs this as root through pkexec; manually it is `sudo syskamling
+/// rapl-grant`.
+pub fn grant_rapl() -> std::io::Result<Vec<std::path::PathBuf>> {
+    grant_rapl_in(&std::path::Path::new("/sys/class/powercap"))
+}
+
+/// Testable core of [`grant_rapl`]: chmod every energy_uj under `base` to
+/// 0444. Errors when no powercap domain exists at all.
+fn grant_rapl_in(base: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    use std::os::unix::fs::PermissionsExt;
+    let files = rapl_energy_files(base);
+    if files.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no powercap energy counters found (kernel without RAPL?)",
+        ));
+    }
+    for f in &files {
+        fs::set_permissions(f, fs::Permissions::from_mode(0o444))?;
+    }
+    Ok(files)
+}
+
 /// Find the PSU's hwmon dir (driver `msipsu`) and parse total power,
 /// per-rail voltage/current, fan RPM and temperature. `root` is a parameter
 /// so tests can point it at a fake sysfs tree.
@@ -870,6 +929,41 @@ mod tests {
                 assert!((0.0..1000.0).contains(&w), "implausible RAPL wattage {w}");
             }
         }
+    }
+
+    #[test]
+    fn grant_rapl_in_flips_counters_to_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("syskamling-rapl-grant-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let dom = root.join("fake-rapl:0");
+        fs::create_dir_all(&dom).unwrap();
+        fs::write(dom.join("energy_uj"), "123").unwrap();
+        fs::set_permissions(dom.join("energy_uj"), fs::Permissions::from_mode(0o600)).unwrap();
+        // a dir without ':' carries no counter and must be skipped
+        fs::create_dir_all(root.join("fake-rapl")).unwrap();
+        let done = grant_rapl_in(&root).expect("grant must succeed on a fake tree");
+        assert_eq!(done.len(), 1, "only the domain counter may be granted");
+        let mode = fs::metadata(dom.join("energy_uj"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o444);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn grant_rapl_in_without_counters_errors() {
+        let root = std::env::temp_dir().join(format!("syskamling-rapl-none-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        assert!(
+            grant_rapl_in(&root).is_err(),
+            "an empty powercap tree must error, not silently succeed"
+        );
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

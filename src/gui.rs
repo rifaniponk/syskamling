@@ -19,7 +19,7 @@ use crate::docker::{
     self, ContainerSummary, DiskSummary, Docker, DockerError, EventMessage, ImageSummary, LogLine,
     StatsSample, StreamKind, SystemInfo,
 };
-use crate::hw::{HwSample, Sampler};
+use crate::hw::{self as hwmod, HwSample, Sampler};
 use crate::hw_inventory as hwinv;
 use crate::hw_inventory::{gpu_stats, gpu_stats_hwmon_only, GpuStat};
 use crate::icons::{self as iconsmod, TexCache};
@@ -232,6 +232,12 @@ struct Gui {
     hw_gpu_pwr_hist: VecDeque<f64>,
     /// summed CPU package power (RAPL) in watts
     hw_cpu_pwr_hist: VecDeque<f64>,
+    /// true when RAPL counters exist but are root-only: the Power page then
+    /// offers the pkexec "Enable CPU power" button
+    rapl_grant_needed: bool,
+    /// true when the pkexec spawn failed (no polkit on the system): the
+    /// button hint falls back to the manual sudo command
+    rapl_grant_failed: bool,
     /// live per-GPU stats (busy, VRAM, temp, power)
     gpus: Vec<GpuStat>,
     // --- ports tab ---
@@ -337,6 +343,8 @@ impl Gui {
             hw_psu_w_hist: VecDeque::new(),
             hw_gpu_pwr_hist: VecDeque::new(),
             hw_cpu_pwr_hist: VecDeque::new(),
+            rapl_grant_needed: false,
+            rapl_grant_failed: false,
             gpus: Vec::new(),
             ports: Vec::new(),
             selected_port: None,
@@ -537,6 +545,9 @@ impl Gui {
             push(&mut self.hw_cpu_pwr_hist, cpu_w);
         }
         self.gpus = gpus;
+        // re-check each sample: once the counters are granted (or revoked at
+        // reboot) the Power page button must appear / disappear accordingly
+        self.rapl_grant_needed = hwmod::rapl_grant_needed();
         self.hw = Some(s);
     }
 
@@ -4934,6 +4945,22 @@ impl SysKamlingApp {
                         }
                     });
                 });
+                // RAPL counters exist but are root-only: offer a one-click
+                // pkexec grant instead of a dead "no data" tile
+                if self.gui.rapl_grant_needed {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Enable CPU power (admin)").clicked() {
+                            self.gui.rapl_grant_failed = !spawn_rapl_grant();
+                        }
+                        let note = if self.gui.rapl_grant_failed {
+                            "pkexec unavailable — run `sudo syskamling rapl-grant` in a terminal"
+                        } else {
+                            "asks for your password once (polkit); counters go back to root-only after a reboot"
+                        };
+                        ui.label(RichText::new(note).size(11.5).color(FAINT));
+                    });
+                }
                 ui.add_space(14.0);
 
                 // ---- breakdown: one row per watt consumer ----
@@ -6842,6 +6869,21 @@ enum Viz {
     None,
     Ratio(f32),
     Spark(Vec<f64>),
+}
+
+/// Hand the RAPL one-shot to polkit: `pkexec` pops the desktop's graphical
+/// password dialog and runs this same binary as root with `rapl-grant`.
+/// Returns true when the helper was spawned — the chmod itself lands
+/// asynchronously and shows up on the next hardware sample.
+fn spawn_rapl_grant() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    std::process::Command::new("pkexec")
+        .arg(exe)
+        .arg("rapl-grant")
+        .spawn()
+        .is_ok()
 }
 
 fn kpi_card(ui: &mut Ui, k: &Kpi) {
@@ -11645,6 +11687,20 @@ mod power_page_tests {
             "empty tiles must not say collecting…: {all}"
         );
         assert!(all.contains("no data"), "no-data placeholder missing: {all}");
+        // with the grant flag set (a root-only-RAPL box), the page must offer
+        // the pkexec button — set explicitly so CI boxes without powercap
+        // still exercise the wiring
+        app.gui.rapl_grant_needed = true;
+        let texts = offscreen_pass(&ctx, &mut app, (1280.0, 1600.0), |a, ui| a.power_view(ui));
+        let all: String = texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all.contains("Enable CPU power (admin)"),
+            "pkexec grant button missing: {all}"
+        );
     }
 
     #[test]

@@ -78,6 +78,30 @@ syskamling -s /path/to/docker.sock
 - Double-click a container to jump straight to its logs.
 - The filter box at the top of the sidebar filters the current list.
 
+### CPU package power (RAPL)
+
+The kernel exposes per-package energy counters
+(`/sys/class/powercap/intel-rapl:*/energy_uj`) root-only by default, so the
+CPU watts tile shows "no data" for ordinary users. The Power page then offers
+an **Enable CPU power (admin)** button: it asks polkit (`pkexec`) for your
+password once and flips the counters to world-readable until the next reboot.
+The same thing from a terminal:
+
+```sh
+sudo syskamling rapl-grant
+```
+
+For a reboot-proof grant, add a udev rule in `/etc/udev/rules.d/99-rapl.rules`:
+
+```
+ACTION=="add", SUBSYSTEM=="powercap", RUN+="/bin/sh -c 'chmod 0444 /sys%p/energy_uj'"
+```
+
+then `sudo udevadm control --reload && sudo udevadm trigger -s powercap`.
+
+Note: world-readable energy counters are a local side-channel (another user
+could infer CPU activity) — fine on a personal machine, not on a shared one.
+
 ### TUI keys
 
 | Key | Action |
