@@ -297,11 +297,12 @@ impl Sampler {
                         {
                             if let Ok(v) = fs::read_to_string(p.join("temp1_input")) {
                                 if let Ok(m) = v.trim().parse::<f64>() {
-                                    // hwmon reports -273150 m°C (-273 °C,
-                                    // absolute zero) when the sensor is
-                                    // unavailable — not a real reading
+                                    // virtual/VM controllers report junk here:
+                                    // -273150 m°C (absolute-zero "unavailable"
+                                    // sentinel) or small negatives. Same window
+                                    // hwmon_sensors() uses for real readings.
                                     let c = m / 1000.0;
-                                    if (-200.0..200.0).contains(&c) {
+                                    if c > 0.0 && c < 150.0 {
                                         d.temp_c = Some(c);
                                     }
                                 }
