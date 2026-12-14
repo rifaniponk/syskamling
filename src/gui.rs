@@ -11690,9 +11690,7 @@ mod power_page_tests {
         // the breakdown: the GPU KPI tile above also names the hottest card.
         let heading = all.find("Where the watts go").expect("heading missing");
         let breakdown = &all[heading..];
-        let cpu_pos = breakdown
-            .find("CPU package")
-            .expect("CPU row missing");
+        let cpu_pos = breakdown.find("CPU package").expect("CPU row missing");
         let gpu1_pos = breakdown
             .find("GeForce RTX 3090")
             .expect("3090 row missing");
@@ -11721,9 +11719,7 @@ mod power_page_tests {
         }];
         // first sample: everything readable, seeds the cache
         app.gui.push_hw(s.clone(), fake_gpus());
-        let _ = offscreen_pass(&ctx, &mut app, (1280.0, 1600.0), |a, ui| {
-            a.power_view(ui)
-        });
+        let _ = offscreen_pass(&ctx, &mut app, (1280.0, 1600.0), |a, ui| a.power_view(ui));
         // second sample: GPU power counters and RAPL go dark
         let mut gpus = fake_gpus();
         for g in &mut gpus {
@@ -11792,7 +11788,10 @@ mod power_page_tests {
             !all.contains("collecting…"),
             "empty tiles must not say collecting…: {all}"
         );
-        assert!(all.contains("no data"), "no-data placeholder missing: {all}");
+        assert!(
+            all.contains("no data"),
+            "no-data placeholder missing: {all}"
+        );
         // with the grant flag set (a root-only-RAPL box), the page must offer
         // the pkexec button — set explicitly so CI boxes without powercap
         // still exercise the wiring

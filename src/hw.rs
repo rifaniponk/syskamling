@@ -528,7 +528,7 @@ fn rapl_energy_files(base: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// "Enable CPU power" button exists for. False when powercap is absent or
 /// every counter is already readable.
 pub fn rapl_grant_needed() -> bool {
-    let files = rapl_energy_files(&std::path::Path::new("/sys/class/powercap"));
+    let files = rapl_energy_files(std::path::Path::new("/sys/class/powercap"));
     !files.is_empty()
         && files
             .iter()
@@ -540,7 +540,7 @@ pub fn rapl_grant_needed() -> bool {
 /// runs this as root through pkexec; manually it is `sudo syskamling
 /// rapl-grant`.
 pub fn grant_rapl() -> std::io::Result<Vec<std::path::PathBuf>> {
-    grant_rapl_in(&std::path::Path::new("/sys/class/powercap"))
+    grant_rapl_in(std::path::Path::new("/sys/class/powercap"))
 }
 
 /// Testable core of [`grant_rapl`]: chmod every energy_uj under `base` to
@@ -956,7 +956,8 @@ mod tests {
 
     #[test]
     fn grant_rapl_in_without_counters_errors() {
-        let root = std::env::temp_dir().join(format!("syskamling-rapl-none-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("syskamling-rapl-none-{}", std::process::id()));
         fs::remove_dir_all(&root).ok();
         fs::create_dir_all(&root).unwrap();
         assert!(
