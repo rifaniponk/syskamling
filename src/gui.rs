@@ -232,6 +232,9 @@ struct Gui {
     hw_gpu_pwr_hist: VecDeque<f64>,
     /// summed CPU package power (RAPL) in watts
     hw_cpu_pwr_hist: VecDeque<f64>,
+    /// last known watts per power-breakdown row (keyed by row label), so a
+    /// momentarily missing sensor reading never blinks a row out of the list
+    watt_cache: HashMap<String, f64>,
     /// true when RAPL counters exist but are root-only: the Power page then
     /// offers the pkexec "Enable CPU power" button
     rapl_grant_needed: bool,
@@ -343,6 +346,7 @@ impl Gui {
             hw_psu_w_hist: VecDeque::new(),
             hw_gpu_pwr_hist: VecDeque::new(),
             hw_cpu_pwr_hist: VecDeque::new(),
+            watt_cache: HashMap::new(),
             rapl_grant_needed: false,
             rapl_grant_failed: false,
             gpus: Vec::new(),
@@ -4969,8 +4973,25 @@ impl SysKamlingApp {
                 // segment colors: GPUs cycle the palette, CPU packages get
                 // ACCENT, the derived remainder stays muted
                 let palette = [CYAN, VIOLET, GREEN, RED, AMBER];
+                // stable, fixed rows: CPU package first, then GPUs in
+                // enumeration order, derived remainder last — never sorted,
+                // never dropped. Missing readings fall back to the last
+                // cached watt value so rows don't blink out between samples.
                 let mut segs: Vec<(String, f64, Color32, String)> = Vec::new();
-                for (i, g) in gpus.iter().filter(|g| g.power_mw.is_some()).enumerate() {
+                for d in pkgs.iter() {
+                    let name = if d.name.starts_with("package") {
+                        "CPU package".to_string()
+                    } else {
+                        d.name.clone()
+                    };
+                    let watts = match d.watts {
+                        Some(w) => w,
+                        None => *self.gui.watt_cache.get(&name).unwrap_or(&0.0),
+                    };
+                    self.gui.watt_cache.insert(name.clone(), watts);
+                    segs.push((name, watts, ACCENT, String::new()));
+                }
+                for (i, g) in gpus.iter().enumerate() {
                     let mut detail = String::new();
                     if let Some(t) = g.temp_c {
                         detail.push_str(&format!("{} °C", temp_str(t)));
@@ -4987,32 +5008,38 @@ impl SysKamlingApp {
                         }
                         detail.push_str(&format!("limit {} W", l as f64 / 1000.0));
                     }
+                    let (watts, stale) = match g.power_mw {
+                        Some(mw) => {
+                            let w = mw as f64 / 1000.0;
+                            self.gui.watt_cache.insert(g.name.clone(), w);
+                            (w, false)
+                        }
+                        None => (
+                            *self.gui.watt_cache.get(&g.name).unwrap_or(&0.0),
+                            true,
+                        ),
+                    };
+                    if stale {
+                        if !detail.is_empty() {
+                            detail.push_str(" · ");
+                        }
+                        detail.push_str("power reading unavailable — showing last known");
+                    }
                     segs.push((
                         g.name.clone(),
-                        g.power_mw.unwrap_or(0) as f64 / 1000.0,
+                        watts,
                         palette[i % palette.len()],
                         detail,
                     ));
                 }
-                for d in pkgs.iter().filter(|d| d.watts.is_some()) {
-                    let name = if d.name.starts_with("package") {
-                        "CPU package".to_string()
-                    } else {
-                        d.name.clone()
-                    };
-                    segs.push((name, d.watts.unwrap_or(0.0), ACCENT, String::new()));
-                }
-                segs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
                 if let Some(t) = psu_w {
                     let rest = (t - known_w).max(0.0);
-                    if rest > 1.0 {
-                        segs.push((
-                            "Board · RAM · storage · fans".to_string(),
-                            rest,
-                            MUTED,
-                            "derived: PSU total minus measured components".into(),
-                        ));
-                    }
+                    segs.push((
+                        "Board · RAM · storage · fans".to_string(),
+                        rest,
+                        MUTED,
+                        "derived: PSU total minus measured components".into(),
+                    ));
                 }
                 card(ui, |ui| {
                     if segs.is_empty() {
@@ -11658,6 +11685,85 @@ mod power_page_tests {
         );
         // with the CPU known, the remainder shrinks: 578 - 263.7 - 88 = 226.3
         assert!(all.contains("226 W"), "adjusted remainder missing: {all}");
+        // rows must keep a stable order regardless of wattage: CPU first,
+        // then GPUs in enumeration order, derived remainder last. Scoped to
+        // the breakdown: the GPU KPI tile above also names the hottest card.
+        let heading = all.find("Where the watts go").expect("heading missing");
+        let breakdown = &all[heading..];
+        let cpu_pos = breakdown
+            .find("CPU package")
+            .expect("CPU row missing");
+        let gpu1_pos = breakdown
+            .find("GeForce RTX 3090")
+            .expect("3090 row missing");
+        let gpu2_pos = breakdown
+            .find("GeForce RTX 4070 SUPER")
+            .expect("4070 SUPER row missing");
+        let rest_pos = breakdown
+            .find("Board · RAM · storage · fans")
+            .expect("remainder row missing");
+        assert!(cpu_pos < gpu1_pos, "CPU must precede GPUs: {breakdown}");
+        assert!(gpu1_pos < gpu2_pos, "GPU order must follow enumeration");
+        assert!(gpu2_pos < rest_pos, "remainder must be last: {breakdown}");
+    }
+
+    #[test]
+    fn power_page_rows_stay_when_a_reading_drops_out() {
+        let _probe = PROBE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let ctx = egui::Context::default();
+        let mut app = power_app(&ctx);
+        let mut s = HwSample::default();
+        s.psu = Some(fake_psu());
+        s.rapl = vec![RaplDomain {
+            name: "package-0".into(),
+            is_package: true,
+            watts: Some(88.0),
+        }];
+        // first sample: everything readable, seeds the cache
+        app.gui.push_hw(s.clone(), fake_gpus());
+        let _ = offscreen_pass(&ctx, &mut app, (1280.0, 1600.0), |a, ui| {
+            a.power_view(ui)
+        });
+        // second sample: GPU power counters and RAPL go dark
+        let mut gpus = fake_gpus();
+        for g in &mut gpus {
+            g.power_mw = None;
+        }
+        s.rapl[0].watts = None;
+        app.gui.push_hw(s, gpus);
+        let texts = offscreen_pass(&ctx, &mut app, (1280.0, 1600.0), |a, ui| a.power_view(ui));
+        let all: String = texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let heading = all.find("Where the watts go").expect("heading missing");
+        let breakdown = &all[heading..];
+        // every row must still be listed, holding its last known value
+        assert!(
+            breakdown.contains("CPU package"),
+            "CPU row vanished: {breakdown}"
+        );
+        assert!(
+            breakdown.contains("GeForce RTX 3090"),
+            "3090 row vanished: {breakdown}"
+        );
+        assert!(
+            breakdown.contains("GeForce RTX 4070 SUPER"),
+            "4070 SUPER row vanished: {breakdown}"
+        );
+        assert!(
+            breakdown.contains("Board · RAM · storage · fans"),
+            "remainder row vanished: {breakdown}"
+        );
+        assert!(
+            breakdown.contains("251 W"),
+            "cached 3090 watts missing: {breakdown}"
+        );
+        assert!(
+            breakdown.contains("power reading unavailable"),
+            "stale-reading note missing: {breakdown}"
+        );
     }
 
     #[test]
