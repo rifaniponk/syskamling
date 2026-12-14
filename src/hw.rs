@@ -297,7 +297,14 @@ impl Sampler {
                         {
                             if let Ok(v) = fs::read_to_string(p.join("temp1_input")) {
                                 if let Ok(m) = v.trim().parse::<f64>() {
-                                    d.temp_c = Some(m / 1000.0);
+                                    // virtual/VM controllers report junk here:
+                                    // -273150 m°C (absolute-zero "unavailable"
+                                    // sentinel) or small negatives. Same window
+                                    // hwmon_sensors() uses for real readings.
+                                    let c = m / 1000.0;
+                                    if c > 0.0 && c < 150.0 {
+                                        d.temp_c = Some(c);
+                                    }
                                 }
                             }
                             break;
@@ -833,15 +840,10 @@ mod tests {
                 assert!(t > 0.0 && t < 150.0, "implausible disk temp {t}");
             }
         }
-        // NVMe drives expose hwmon temps on real hardware; if one is present
-        // it must carry a temperature.
-        if b.disks.iter().any(|d| d.name.starts_with("nvme")) {
-            assert!(b
-                .disks
-                .iter()
-                .filter(|d| d.name.starts_with("nvme"))
-                .all(|d| d.temp_c.is_some()));
-        }
+        // NVMe drives expose hwmon temps on real hardware, but VMs and some
+        // controllers report none (or the -273 °C "unavailable" sentinel,
+        // which the sampler filters out) — exposure is best-effort, so only
+        // plausibility is asserted (above); presence is not guaranteed.
     }
 
     #[test]
