@@ -227,6 +227,8 @@ pub struct GpuStat {
     pub vram_used: u64,
     /// Milliwatts, when exposed.
     pub power_mw: Option<u64>,
+    /// Power limit in milliwatts, when exposed (nvidia-smi power.limit).
+    pub power_limit_mw: Option<u64>,
     pub driver: &'static str,
 }
 
@@ -425,14 +427,20 @@ fn gpu_from_amdgpu(card_dev: &str, name: &str) -> Option<GpuStat> {
         vram_used: sysfs(&format!("{card_dev}/mem_info_vram_used"))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0),
-        power_mw: sysfs(&hwmon.join("power1_input").to_string_lossy()).and_then(|s| s.parse().ok()),
+        // amdgpu reports power1_input in microwatts; GpuStat wants milliwatts
+        power_mw: sysfs(&hwmon.join("power1_input").to_string_lossy())
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|uw| (uw / 1000.0) as u64),
+        power_limit_mw: sysfs(&hwmon.join("power1_cap").to_string_lossy())
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|uw| (uw / 1000.0) as u64),
         driver: "amdgpu",
     })
 }
 
 /// One row from `nvidia-smi --query-gpu=… --format=csv,noheader,nounits`.
 fn parse_nvidia_row(row: &str) -> Option<GpuStat> {
-    // "NVIDIA GeForce RTX 5080, 55, 99, 16303, 15266, 194.68, 595.99.02"
+    // "NVIDIA GeForce RTX 5080, 55, 99, 16303, 15266, 194.68, 575.00, 595.99.02"
     let f: Vec<&str> = row.split(',').map(|s| s.trim()).collect();
     if f.len() < 6 {
         return None;
@@ -445,6 +453,7 @@ fn parse_nvidia_row(row: &str) -> Option<GpuStat> {
         vram_total: num(3).map(|mib| mib as u64 * 1024 * 1024).unwrap_or(0),
         vram_used: num(4).map(|mib| mib as u64 * 1024 * 1024).unwrap_or(0),
         power_mw: num(5).map(|w| (w * 1000.0) as u64),
+        power_limit_mw: num(6).map(|w| (w * 1000.0) as u64),
         driver: "nvidia",
     })
 }
@@ -456,7 +465,7 @@ pub fn gpu_stats() -> Vec<GpuStat> {
     let mut out = gpu_stats_hwmon_only();
     // nvidia-smi covers every NVIDIA card with richer numbers than sysfs
     if nvidia_cards_present() {
-        let q = "name,temperature.gpu,utilization.gpu,memory.total,memory.used,power.draw,driver_version";
+        let q = "name,temperature.gpu,utilization.gpu,memory.total,memory.used,power.draw,power.limit,driver_version";
         if let Ok(o) = std::process::Command::new("nvidia-smi")
             .args(["--query-gpu", q, "--format=csv,noheader,nounits"])
             .output()
@@ -533,6 +542,7 @@ pub fn gpu_stats_hwmon_only() -> Vec<GpuStat> {
                 vram_total: 0,
                 vram_used: 0,
                 power_mw: None,
+                power_limit_mw: None,
                 driver: "nvidia",
             });
             continue; // nvidia-smi covers these with richer numbers
@@ -547,6 +557,7 @@ pub fn gpu_stats_hwmon_only() -> Vec<GpuStat> {
                 vram_total: 0,
                 vram_used: 0,
                 power_mw: None,
+                power_limit_mw: None,
                 driver: "other",
             });
         }
@@ -709,15 +720,17 @@ mod tests {
 
     #[test]
     fn parse_nvidia_row_reads_all_fields() {
-        let g =
-            parse_nvidia_row("NVIDIA GeForce RTX 5080, 55, 99, 16303, 15266, 194.68, 595.99.02")
-                .unwrap();
+        let g = parse_nvidia_row(
+            "NVIDIA GeForce RTX 5080, 55, 99, 16303, 15266, 194.68, 575.00, 595.99.02",
+        )
+        .unwrap();
         assert_eq!(g.name, "NVIDIA GeForce RTX 5080");
         assert_eq!(g.temp_c, Some(55.0));
         assert_eq!(g.busy_pct, Some(99.0));
         assert_eq!(g.vram_total, 16303 * 1024 * 1024);
         assert_eq!(g.vram_used, 15266 * 1024 * 1024);
         assert_eq!(g.power_mw, Some(194680));
+        assert_eq!(g.power_limit_mw, Some(575000));
         assert_eq!(g.driver, "nvidia");
     }
 

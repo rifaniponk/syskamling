@@ -1533,6 +1533,49 @@ fn render_hardware(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
             ),
         ]),
     ];
+    // power draw: PSU total when a monitorable supply is attached, plus the
+    // summed GPU draw and the CPU package when RAPL is readable
+    {
+        let gpu_w: f64 = app
+            .gpus
+            .iter()
+            .filter_map(|g| g.power_mw)
+            .map(|w| w as f64 / 1000.0)
+            .sum();
+        let cpu_w: f64 = s
+            .rapl
+            .iter()
+            .filter(|d| d.is_package)
+            .filter_map(|d| d.watts)
+            .sum();
+        let mut parts = Vec::new();
+        if let Some(p) = &s.psu {
+            parts.push(format!("{:.0} W total", p.power_w));
+            if let Some(t) = p.temp_c {
+                parts.push(format!("{:.0}°C", t));
+            }
+            if let Some(f) = p.fan_rpm {
+                parts.push(format!("fan {f}"));
+            }
+        }
+        if gpu_w > 0.0 {
+            parts.push(format!("gpu {:.0} W", gpu_w));
+        }
+        if cpu_w > 0.0 {
+            parts.push(format!("cpu {:.0} W", cpu_w));
+        }
+        if !parts.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("power   ", Style::default().fg(Color::Gray)),
+                Span::styled(
+                    parts.join("  "),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+    }
     // one line per GPU, one per disk
     for g in &app.gpus {
         let busy = g
